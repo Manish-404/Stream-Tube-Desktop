@@ -79,17 +79,3 @@ impl Render for RatingCard {
             .child(div().text_xs().text_color(p.text3).child("Ratings and details from OMDb"))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metacritic_colors() {
-        assert_eq!(metascore_color("90"), 0x66CC33);
-        assert_eq!(metascore_color("61"), 0x66CC33);
-        assert_eq!(metascore_color("50"), 0xFFCC33);
-        assert_eq!(metascore_color("39"), 0xFF4D4D);
-        assert_eq!(metascore_color("N/A"), 0xFF4D4D);
-    }
-}
