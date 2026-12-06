@@ -1,6 +1,7 @@
 use crate::api::innertube;
 use crate::i18n::{t as translate, tf};
 use crate::api::json::compact_number;
+use crate::api::ratings::{self, Rating};
 use crate::api::services::{self, Votes};
 use crate::api::types::*;
 use crate::player::controller::{Player, PlayerEvent, player};
@@ -46,6 +47,8 @@ pub struct WatchPage {
     playlist_id: Option<String>,
     info: Load<WatchInfo>,
     votes: Option<Votes>,
+    /// IMDb / Rotten Tomatoes rating of a trailer or film, when Settings has it on
+    film_rating: Option<Rating>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
     /// the like or dislike just clicked and a count of clicks, for its animation
@@ -164,6 +167,7 @@ impl WatchPage {
             playlist_id,
             info: Load::Loading,
             votes: None,
+            film_rating: None,
             counted_rating: 0,
             rating_pop: (0, 0),
             desc_expanded: false,
@@ -474,6 +478,7 @@ impl WatchPage {
         let id = self.id.clone();
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
         self.counted_rating = store::rating(&self.id);
+        self.film_rating = None;
         if store::settings_snapshot().ryd {
             let rating_id = id.clone();
             cx.spawn(async move |this, cx| {
@@ -547,6 +552,7 @@ impl WatchPage {
                         });
                         let comments_token = w.comments_token.clone();
                         let has_chat = w.live_chat.is_some();
+                        let film = ratings::film_query(&w.title);
                         if let (Some(pid), Some(list)) = (this.playlist_id.clone(), w.playlist.as_ref()) {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);
                         }
@@ -554,6 +560,24 @@ impl WatchPage {
                         this.info = Load::Ready(w);
                         if has_chat {
                             this.start_chat(cx);
+                        }
+                        if s.movie_ratings
+                            && !s.omdb_key.trim().is_empty()
+                            && !crate::incognito::active()
+                            && let Some(query) = film
+                        {
+                            let key = s.omdb_key.trim().to_string();
+                            let video_id = this.id.clone();
+                            cx.spawn(async move |this, cx| {
+                                let rating = blocking(move || ratings::lookup(&query, &key).ok().flatten()).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.id == video_id && store::settings_snapshot().movie_ratings {
+                                        this.film_rating = rating;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                         if !s.hide_comments {
                             if let Some(t) = comments_token {
@@ -782,6 +806,7 @@ impl WatchPage {
             .gap_3()
             .pt_3()
             .child(selectable_text(SharedString::from(format!("watch-title-{}", w.id)), title).text_xl().font_weight(FontWeight::BOLD).text_color(p.text))
+            .when_some(self.film_rating.as_ref().filter(|_| s.movie_ratings), |d, r| d.child(film_rating_row(r, cx)))
             .child(
                 div()
                     .flex()
@@ -2239,6 +2264,32 @@ pub(crate) fn play_in_mini_player(playback: Entity<Player>, video: VideoItem, cx
         });
     })
     .detach();
+}
+
+/// IMDb and Rotten Tomatoes scores under the title, with the film OMDb matched so a wrong match shows.
+fn film_rating_row(r: &Rating, cx: &App) -> Div {
+    let p = pal(cx);
+    let chip = || div().flex().items_center().h_7().px_3().rounded_full().bg(p.chip).text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text);
+    let url = r.imdb_url();
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .when_some(r.imdb.clone(), |d, score| {
+            d.child(
+                chip()
+                    .id("film-imdb")
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(p.hover))
+                    .on_click(move |_, _, _| {
+                        let _ = open::that(&url);
+                    })
+                    .child(format!("IMDb {score}")),
+            )
+        })
+        .when_some(r.rotten_tomatoes.clone(), |d, score| d.child(chip().child(format!("Rotten Tomatoes {score}"))))
+        .child(div().text_xs().text_color(p.text3).child(format!("{} ({})", r.title, r.year)))
 }
 
 /// A like or dislike count, exact below a million (with separators) so that

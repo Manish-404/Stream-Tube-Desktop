@@ -169,6 +169,11 @@ pub struct Settings {
     pub only_youtube_playlists_in_save: bool,
     /// delete the downloaded installer/package after updating
     pub delete_installer_after_update: bool,
+    /// show an IMDb / Rotten Tomatoes rating on trailers and films; sends the film's
+    /// title and year to OMDb, so it stays off until the user turns it on
+    pub movie_ratings: bool,
+    /// the user's own OMDb API key
+    pub omdb_key: String,
 }
 
 impl Default for Settings {
@@ -296,6 +301,8 @@ impl Default for Settings {
             double_click_fullscreen: true,
             original_audio: true,
             hover_preview: true,
+            movie_ratings: false,
+            omdb_key: String::new(),
         }
     }
 }
