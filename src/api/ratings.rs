@@ -141,6 +141,27 @@ fn movie_title(plain: &str) -> Option<String> {
     None
 }
 
+/// The film's title in one part of a trailer's video title, if that part has one.
+fn trailer_part_title(part: &str) -> Option<String> {
+    let padded = format!(" {}", part.trim());
+    // to_ascii_lowercase keeps every byte offset, so the cut lands on a character boundary
+    let ascii = padded.to_ascii_lowercase();
+    let mut title = padded[..title_end(&ascii)].trim();
+    // "Batman – Main" and "Kalki - Official Hindi" lose what is left of "Main Trailer" and "Official Hindi Trailer"
+    loop {
+        let before = title;
+        title = title.trim_end_matches(['-', '–', '—', ':', ',']).trim_end();
+        let (head, last) = title.rsplit_once(' ').unwrap_or(("", title));
+        if BEFORE_END.contains(&last.to_lowercase().as_str()) || last.starts_with('#') || last == "I" {
+            title = head.trim_end();
+        }
+        if title == before {
+            break;
+        }
+    }
+    (2..=80).contains(&title.chars().count()).then(|| title.to_string())
+}
+
 /// Reads a film's title and year out of a video title such as
 /// "Dune: Part Two | Official Trailer (2024)". None when the video isn't a trailer or film.
 /// A video that isn't a trailer must run longer than 40 minutes (`duration_secs`; None if not known yet).
@@ -181,26 +202,12 @@ pub fn film_query(video_title: &str, duration_secs: Option<u64>) -> Option<FilmQ
     if !trailer {
         return Some(FilmQuery { title: movie_title(&plain)?, year, trailer });
     }
-    // "Official Trailer | Dune" and "Dune | Official Trailer" both give "Dune"
-    for part in plain.split(['|', '•']) {
-        let padded = format!(" {}", part.trim());
-        // to_ascii_lowercase keeps every byte offset, so the cut lands on a character boundary
-        let ascii = padded.to_ascii_lowercase();
-        let mut title = padded[..title_end(&ascii)].trim();
-        // "Batman – Main" and "Kalki - Official Hindi" lose what is left of "Main Trailer" and "Official Hindi Trailer"
-        loop {
-            let before = title;
-            title = title.trim_end_matches(['-', '–', '—', ':', ',']).trim_end();
-            let (head, last) = title.rsplit_once(' ').unwrap_or(("", title));
-            if BEFORE_END.contains(&last.to_lowercase().as_str()) || last.starts_with('#') {
-                title = head.trim_end();
-            }
-            if title == before {
-                break;
-            }
-        }
-        if (2..=80).contains(&title.chars().count()) {
-            return Some(FilmQuery { title: title.to_string(), year, trailer });
+    // "Official Trailer | Dune" and "Dune | Official Trailer" both give "Dune"; some uploaders write the bar as " I "
+    let bars = plain.split(['|', '•']);
+    let capital_i = plain.split(['|', '•']).flat_map(|p| p.split(" I ")).collect::<Vec<_>>();
+    for part in bars.chain(capital_i.into_iter()) {
+        if let Some(title) = trailer_part_title(part) {
+            return Some(FilmQuery { title, year, trailer });
         }
     }
     None
@@ -475,6 +482,8 @@ mod tests {
     #[test]
     fn handles_non_ascii_titles() {
         assert_eq!(q("Amélie Official Trailer"), Some(("Amélie".into(), None)));
+        assert_eq!(q("The Body I Official Trailer I Netflix"), Some(("The Body".into(), None)));
+        assert_eq!(q("Official Trailer I The Body"), Some(("The Body".into(), None)));
         assert_eq!(q("KGF Chapter 2 | Official Trailer | यश"), Some(("KGF Chapter 2".into(), None)));
     }
 
