@@ -93,7 +93,8 @@ fn rating_pending() -> &'static Mutex<HashSet<String>> {
 
 /// The film a trailer or full-movie card is about, and when it was uploaded ("3 years ago").
 fn rating_query(v: &VideoItem) -> Option<(crate::api::ratings::FilmQuery, String)> {
-    let q = crate::api::ratings::film_query(&v.title)?;
+    // a live stream or a Short has no duration, which is too short for a film
+    let q = crate::api::ratings::film_query(&v.title, Some(v.duration_secs.unwrap_or(0)))?;
     let date = v.published_text.clone().or_else(|| v.published_ts.map(crate::api::json::relative_from_ts)).unwrap_or_default();
     Some((q, date))
 }

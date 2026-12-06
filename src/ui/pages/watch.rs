@@ -553,7 +553,11 @@ impl WatchPage {
                         });
                         let comments_token = w.comments_token.clone();
                         let has_chat = w.live_chat.is_some();
-                        let film = ratings::film_query(&w.title);
+                        let duration = {
+                            let p = pl.read(cx);
+                            p.video.as_ref().and_then(|v| v.duration_secs).or((p.duration > 0.0).then_some(p.duration as u64))
+                        };
+                        let film = ratings::film_query(&w.title, duration);
                         let date_text = w.date_text.clone();
                         if let (Some(pid), Some(list)) = (this.playlist_id.clone(), w.playlist.as_ref()) {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);

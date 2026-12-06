@@ -61,10 +61,13 @@ impl Rating {
 }
 
 /// Words that make a video a film or trailer. Anything else (reviews, reactions) gets no lookup.
-const FILM_WORDS: [&str; 4] = ["trailer", "teaser", "full movie", "full film"];
+const FILM_WORDS: [&str; 6] = ["trailer", "teaser", "movie", "full film", "मूवी", "फिल्म"];
+
+/// A video that isn't a trailer counts as a film only if it runs longer than this.
+pub const MIN_FILM_SECS: u64 = 40 * 60;
 
 /// Videos about a film rather than the film or its trailer.
-const NOT_A_FILM: [&str; 8] = ["trailers", "reaction", "reacts", "review", "breakdown", "explained", "analysis", "ranked"];
+const NOT_A_FILM: [&str; 9] = ["trailers", "movies", "reaction", "reacts", "review", "breakdown", "explained", "analysis", "ranked"];
 
 /// What follows the film's title in "Dune Official Trailer"; the title ends where the first one starts,
 /// unless "Trailer Park Boys" shows it is part of the title (see `AFTER_END`).
@@ -109,11 +112,45 @@ fn title_end(ascii: &str) -> usize {
     end
 }
 
+/// Where a full movie's own title ends: "Devdas Full Movie in 8K", "Baghban Superhit Hindi Movie".
+const MOVIE_NOISE: [&str; 8] = [" full ", " superhit", " blockbuster", " hindi ", " movie", " 4k", " 8k", " hd"];
+
+/// What separates the title from the cast and the rest in a full movie's video title.
+const MOVIE_SPLITS: [&str; 6] = [" - ", " – ", " — ", " । ", " I ", " • "];
+
+/// The film in the title of a full-movie video: the first part, up to the words that describe the upload.
+fn movie_title(plain: &str) -> Option<String> {
+    for part in plain.split(['|', '•']) {
+        let mut seg = part.trim();
+        for split in MOVIE_SPLITS {
+            if let Some(i) = seg.find(split) {
+                seg = &seg[..i];
+            }
+        }
+        let padded = format!(" {}", seg.trim());
+        let ascii = padded.to_ascii_lowercase();
+        // a noise word at the very start belongs to the title ("Full Metal Jacket")
+        let end = MOVIE_NOISE.iter().filter_map(|m| ascii[1..].find(m).map(|i| i + 1)).min().unwrap_or(padded.len());
+        let title = padded[..end].trim().trim_end_matches(['-', '–', '—', ':', ',']).trim();
+        // "Full Movie | Devdas": the first part says nothing about which film
+        let only_noise = title.split_whitespace().all(|w| MOVIE_NOISE.iter().any(|n| n.trim() == w.to_lowercase()));
+        if !only_noise && (2..=80).contains(&title.chars().count()) {
+            return Some(title.to_string());
+        }
+    }
+    None
+}
+
 /// Reads a film's title and year out of a video title such as
 /// "Dune: Part Two | Official Trailer (2024)". None when the video isn't a trailer or film.
-pub fn film_query(video_title: &str) -> Option<FilmQuery> {
+/// A video that isn't a trailer must run longer than 40 minutes (`duration_secs`; None if not known yet).
+pub fn film_query(video_title: &str, duration_secs: Option<u64>) -> Option<FilmQuery> {
     let lower = video_title.to_lowercase();
     if !FILM_WORDS.iter().any(|w| lower.contains(w)) || NOT_A_FILM.iter().any(|w| lower.contains(w)) {
+        return None;
+    }
+    let trailer = lower.contains("trailer") || lower.contains("teaser");
+    if !trailer && duration_secs.is_some_and(|d| d < MIN_FILM_SECS) {
         return None;
     }
     // drop (...) and [...], keeping a year found in one of them
@@ -141,6 +178,9 @@ pub fn film_query(video_title: &str) -> Option<FilmQuery> {
         }
     }
     let plain = plain.replace(" :", ":");
+    if !trailer {
+        return Some(FilmQuery { title: movie_title(&plain)?, year, trailer });
+    }
     // "Official Trailer | Dune" and "Dune | Official Trailer" both give "Dune"
     for part in plain.split(['|', '•']) {
         let padded = format!(" {}", part.trim());
@@ -160,7 +200,6 @@ pub fn film_query(video_title: &str) -> Option<FilmQuery> {
             }
         }
         if (2..=80).contains(&title.chars().count()) {
-            let trailer = lower.contains("trailer") || lower.contains("teaser");
             return Some(FilmQuery { title: title.to_string(), year, trailer });
         }
     }
@@ -386,7 +425,7 @@ mod tests {
     use serde_json::json;
 
     fn q(video: &str) -> Option<(String, Option<u16>)> {
-        film_query(video).map(|f| (f.title, f.year))
+        film_query(video, Some(2 * 3600)).map(|f| (f.title, f.year))
     }
 
     #[test]
@@ -450,6 +489,38 @@ mod tests {
         assert_eq!(r.imdb.as_deref(), Some("8.5"));
         assert_eq!(r.rotten_tomatoes.as_deref(), Some("92%"));
         assert_eq!(r.imdb_url(), "https://www.imdb.com/title/tt15239678/");
+    }
+
+    #[test]
+    fn reads_the_film_out_of_a_full_movie_upload() {
+        assert_eq!(q("Devdas (2002) Full Movie in 8K/4K Ultra HD I SRK, Aishwarya..."), Some(("Devdas".into(), Some(2002))));
+        assert_eq!(q("Bhag Milkha Bhag Full Movie I Farhan Akhtar I Divya Dutta I Su..."), Some(("Bhag Milkha Bhag".into(), None)));
+        assert_eq!(
+            q("Ra One - Shah Rukh Khan की अब तक की सबसे खतरनाक एक्शन हिंदी मूवी । Kareena Kapoor । Full HD Movie"),
+            Some(("Ra One".into(), None))
+        );
+        assert_eq!(q("MUSA (Moses) – The Movie (2026) | The Boy Pharaoh Raised to Be His Doom | Full Islamic Movie in 4K"), Some(("MUSA".into(), Some(2026))));
+        assert_eq!(q("Baghban (बागबान) Superhit Full Hindi Movie | Amitabh Bachchan | Hema Malini | Salman Khan"), Some(("Baghban".into(), None)));
+        assert_eq!(q("Full Metal Jacket Full Movie"), Some(("Full Metal Jacket".into(), None)));
+        assert_eq!(q("Full Movie | Devdas"), Some(("Devdas".into(), None)));
+    }
+
+    #[test]
+    fn a_compilation_has_no_film_to_look_up() {
+        assert_eq!(q("DCP I New Hindi Dubbed Movies 2026 | Mahesh Babu I Kiara Advani"), None);
+    }
+
+    #[test]
+    fn a_film_must_run_longer_than_40_minutes() {
+        let title = "Bhag Milkha Bhag Full Movie I Farhan Akhtar";
+        assert!(film_query(title, Some(2399)).is_none());
+        assert!(film_query(title, Some(2400)).is_some());
+        // a live stream or a Short has no duration
+        assert!(film_query(title, Some(0)).is_none());
+        // not known yet (the watch page before the player has it)
+        assert!(film_query(title, None).is_some());
+        // a trailer is short by nature
+        assert!(film_query("Dune | Official Trailer", Some(150)).is_some());
     }
 
     #[test]
@@ -553,8 +624,8 @@ mod tests {
     fn cast_after_the_trailer_marker_is_not_part_of_the_title() {
         assert_eq!(q("ABOVE THE BELOW Official Trailer (2026) Idris Elba"), Some(("ABOVE THE BELOW".into(), Some(2026))));
         assert_eq!(q("The Take | Official Teaser | Netflix"), Some(("The Take".into(), None)));
-        assert!(film_query("Dune | Official Trailer").unwrap().trailer);
-        assert!(!film_query("Inception (2010) Full Movie").unwrap().trailer);
+        assert!(film_query("Dune | Official Trailer", Some(120)).unwrap().trailer);
+        assert!(!film_query("Inception (2010) Full Movie", Some(8880)).unwrap().trailer);
     }
 
     #[test]
