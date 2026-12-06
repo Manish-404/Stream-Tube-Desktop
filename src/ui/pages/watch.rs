@@ -2278,7 +2278,11 @@ fn film_rating_row(found: &Result<Option<Rating>, String>, cx: &App) -> Div {
         Ok(None) => return div().text_xs().text_color(p.text3).child(translate("No IMDb or Rotten Tomatoes rating for this film yet").to_string()),
         Err(e) => return div().text_xs().text_color(p.text3).child(format!("{} {e}", translate("Movie ratings:"))),
     };
-    let chip = || div().flex().items_center().h_7().px_3().rounded_full().bg(p.chip).text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text);
+    let chip = || div().flex().items_center().h_7().px_3().rounded_full().text_sm().font_weight(FontWeight::SEMIBOLD);
+    // each service's logo colour: IMDb yellow with black text, Rotten Tomatoes red with white text
+    const IMDB_YELLOW: u32 = 0xF5C518;
+    const IMDB_YELLOW_HOVER: u32 = 0xFFD84A;
+    const TOMATO_RED: u32 = 0xFA320A;
     let url = r.imdb_url();
     div()
         .flex()
@@ -2289,15 +2293,17 @@ fn film_rating_row(found: &Result<Option<Rating>, String>, cx: &App) -> Div {
             d.child(
                 chip()
                     .id("film-imdb")
+                    .bg(rgb(IMDB_YELLOW))
+                    .text_color(rgb(0x000000))
                     .cursor_pointer()
-                    .hover(move |st| st.bg(p.hover))
+                    .hover(|st| st.bg(rgb(IMDB_YELLOW_HOVER)))
                     .on_click(move |_, _, _| {
                         let _ = open::that(&url);
                     })
                     .child(format!("IMDb {score}")),
             )
         })
-        .when_some(r.rotten_tomatoes.clone(), |d, score| d.child(chip().child(format!("Rotten Tomatoes {score}"))))
+        .when_some(r.rotten_tomatoes.clone(), |d, score| d.child(chip().bg(rgb(TOMATO_RED)).text_color(rgb(0xFFFFFF)).child(format!("Rotten Tomatoes {score}"))))
         .child(div().text_xs().text_color(p.text3).child(format!("{} ({})", r.title, r.year)))
 }
 
