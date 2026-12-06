@@ -48,7 +48,8 @@ pub struct WatchPage {
     info: Load<WatchInfo>,
     votes: Option<Votes>,
     /// IMDb / Rotten Tomatoes rating of a trailer or film, when Settings has it on
-    film_rating: Option<Rating>,
+    /// None until the lookup is done; then the rating, no rating yet, or why it failed
+    film_rating: Option<Result<Option<Rating>, String>>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
     /// the like or dislike just clicked and a count of clicks, for its animation
@@ -561,18 +562,19 @@ impl WatchPage {
                         if has_chat {
                             this.start_chat(cx);
                         }
+                        let omdb_key = ratings::clean_key(&s.omdb_key);
                         if s.movie_ratings
-                            && !s.omdb_key.trim().is_empty()
+                            && !omdb_key.is_empty()
                             && !crate::incognito::active()
                             && let Some(query) = film
                         {
-                            let key = s.omdb_key.trim().to_string();
+                            let key = omdb_key;
                             let video_id = this.id.clone();
                             cx.spawn(async move |this, cx| {
-                                let rating = blocking(move || ratings::lookup(&query, &key).ok().flatten()).await;
+                                let rating = blocking(move || ratings::lookup(&query, &key).map_err(|e| e.to_string())).await;
                                 let _ = this.update(cx, |this, cx| {
                                     if this.id == video_id && store::settings_snapshot().movie_ratings {
-                                        this.film_rating = rating;
+                                        this.film_rating = Some(rating);
                                         cx.notify();
                                     }
                                 });
@@ -2267,8 +2269,14 @@ pub(crate) fn play_in_mini_player(playback: Entity<Player>, video: VideoItem, cx
 }
 
 /// IMDb and Rotten Tomatoes scores under the title, with the film OMDb matched so a wrong match shows.
-fn film_rating_row(r: &Rating, cx: &App) -> Div {
+/// When there is no score, says why instead of leaving the user guessing.
+fn film_rating_row(found: &Result<Option<Rating>, String>, cx: &App) -> Div {
     let p = pal(cx);
+    let r = match found {
+        Ok(Some(r)) => r,
+        Ok(None) => return div().text_xs().text_color(p.text3).child(translate("No IMDb or Rotten Tomatoes rating for this film yet").to_string()),
+        Err(e) => return div().text_xs().text_color(p.text3).child(format!("{} {e}", translate("Movie ratings:"))),
+    };
     let chip = || div().flex().items_center().h_7().px_3().rounded_full().bg(p.chip).text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text);
     let url = r.imdb_url();
     div()

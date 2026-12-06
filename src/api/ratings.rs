@@ -102,6 +102,7 @@ pub fn film_query(video_title: &str) -> Option<FilmQuery> {
             _ => plain.push(c),
         }
     }
+    let plain = plain.replace(" :", ":");
     // "Official Trailer | Dune" and "Dune | Official Trailer" both give "Dune"
     for part in plain.split(['|', '•']) {
         let padded = format!(" {}", part.trim());
@@ -131,7 +132,9 @@ pub fn film_query(video_title: &str) -> Option<FilmQuery> {
 #[derive(Debug, PartialEq)]
 enum Answer {
     Found(Rating),
-    /// OMDb knows no such title: worth remembering
+    /// OMDb lists the film but has no score for it yet (not released)
+    Unrated,
+    /// OMDb knows no such title
     NotFound,
 }
 
@@ -155,8 +158,7 @@ fn parse_answer(status: u16, v: &Value) -> Result<Answer> {
         .map(str::to_string);
     let imdb = text("imdbRating").map(str::to_string);
     if imdb.is_none() && rotten.is_none() {
-        // matched, but nothing is rated yet (an unreleased film)
-        return Ok(Answer::NotFound);
+        return Ok(Answer::Unrated);
     }
     Ok(Answer::Found(Rating {
         imdb,
@@ -168,27 +170,87 @@ fn parse_answer(status: u16, v: &Value) -> Result<Answer> {
 }
 
 fn cache_key(q: &FilmQuery) -> String {
-    format!("omdb:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0))
+    format!("omdb2:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0))
+}
+
+/// What the cache keeps per film. A rating changes slowly, but a film with none yet
+/// (a trailer for next month's release) is asked again the next day.
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    at: i64,
+    rating: Option<Rating>,
+}
+
+const FOUND_FOR_SECS: i64 = 30 * 24 * 3600;
+const MISSING_FOR_SECS: i64 = 24 * 3600;
+
+fn is_fresh(c: &Cached, now: i64) -> bool {
+    now - c.at < if c.rating.is_some() { FOUND_FOR_SECS } else { MISSING_FOR_SECS }
+}
+
+/// The years to try for a film: the one in the video's title, or else this year,
+/// next year and last year (trailers are for new films), and any year as a last resort.
+fn years_to_try(year: Option<u16>, this_year: u16) -> Vec<Option<u16>> {
+    match year {
+        Some(y) => vec![Some(y)],
+        None => vec![Some(this_year), Some(this_year + 1), Some(this_year.saturating_sub(1)), None],
+    }
+}
+
+/// The calendar year of a Unix time (days since 1970 turned into a date, as in Howard Hinnant's `civil_from_days`).
+fn year_of(secs: i64) -> u16 {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_from_march = (5 * doy + 2) / 153;
+    let year = yoe + era * 400 + i64::from(month_from_march >= 10);
+    u16::try_from(year).unwrap_or(2025)
+}
+
+fn ask(title: &str, year: Option<u16>, key: &str) -> Result<Answer> {
+    let mut url = format!("https://www.omdbapi.com/?apikey={}&t={}", http::urlencode(key), http::urlencode(title));
+    if let Some(y) = year {
+        url.push_str(&format!("&y={y}"));
+    }
+    // the status and body only: an error from the HTTP layer would repeat the URL, and the key is in it
+    let (status, body) = http::get_json_status(&url).map_err(|_| anyhow!("OMDb could not be reached"))?;
+    parse_answer(status, &body)
+}
+
+/// The key from what the user pasted: the key itself, or the link in OMDb's email that ends in `apikey=KEY`.
+pub fn clean_key(pasted: &str) -> String {
+    let pasted = pasted.trim();
+    match pasted.split_once("apikey=") {
+        Some((_, rest)) => rest.split(|c: char| c == '&' || c.is_whitespace()).next().unwrap_or("").to_string(),
+        None => pasted.to_string(),
+    }
 }
 
 /// The rating for a film, from the local cache or else from OMDb. Ok(None) means
 /// OMDb has no rating for it; an Err (bad key, offline, daily limit) is not cached.
 pub fn lookup(q: &FilmQuery, key: &str) -> Result<Option<Rating>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let cache = cache_key(q);
-    if let Some(hit) = store::kv_get(&cache).and_then(|t| serde_json::from_str::<Option<Rating>>(&t).ok()) {
-        return Ok(hit);
+    if let Some(hit) = store::kv_get(&cache).and_then(|t| serde_json::from_str::<Cached>(&t).ok())
+        && is_fresh(&hit, now)
+    {
+        return Ok(hit.rating);
     }
-    let mut url = format!("https://www.omdbapi.com/?apikey={}&t={}", http::urlencode(key), http::urlencode(&q.title));
-    if let Some(y) = q.year {
-        url.push_str(&format!("&y={y}"));
+    let mut rating = None;
+    for year in years_to_try(q.year, year_of(now)) {
+        match ask(&q.title, year, key)? {
+            Answer::Found(r) => {
+                rating = Some(r);
+                break;
+            }
+            // listed but not rated: another year would be a different film
+            Answer::Unrated => break,
+            Answer::NotFound => {}
+        }
     }
-    // the status and body only: an error from the HTTP layer would repeat the URL, and the key is in it
-    let (status, body) = http::get_json_status(&url).map_err(|_| anyhow!("OMDb could not be reached"))?;
-    let rating = match parse_answer(status, &body)? {
-        Answer::Found(r) => Some(r),
-        Answer::NotFound => None,
-    };
-    if let Ok(text) = serde_json::to_string(&rating) {
+    if let Ok(text) = serde_json::to_string(&Cached { at: now, rating: rating.clone() }) {
         store::kv_set(&cache, &text);
     }
     Ok(rating)
@@ -269,10 +331,49 @@ mod tests {
     #[test]
     fn a_missing_score_is_left_out() {
         let v = json!({"Title": "X", "Year": "2030", "imdbRating": "N/A", "imdbID": "tt1", "Ratings": [], "Response": "True"});
-        assert_eq!(parse_answer(200, &v).unwrap(), Answer::NotFound);
+        assert_eq!(parse_answer(200, &v).unwrap(), Answer::Unrated);
         let v = json!({"Title": "X", "Year": "2020", "imdbRating": "6.1", "imdbID": "tt1", "Response": "True"});
         let Answer::Found(r) = parse_answer(200, &v).unwrap() else { panic!("expected a rating") };
         assert_eq!(r.rotten_tomatoes, None);
+    }
+
+    #[test]
+    fn takes_the_key_out_of_a_pasted_link() {
+        assert_eq!(clean_key("  abcd1234 "), "abcd1234");
+        assert_eq!(clean_key("http://www.omdbapi.com/?i=tt3896198&apikey=abcd1234"), "abcd1234");
+        assert_eq!(clean_key("https://www.omdbapi.com/?apikey=abcd1234&t=Dune"), "abcd1234");
+        assert_eq!(clean_key(""), "");
+    }
+
+    #[test]
+    fn a_trailer_prefers_recent_years() {
+        assert_eq!(years_to_try(Some(2010), 2026), vec![Some(2010)]);
+        assert_eq!(years_to_try(None, 2026), vec![Some(2026), Some(2027), Some(2025), None]);
+    }
+
+    #[test]
+    fn a_missing_rating_is_asked_again_the_next_day() {
+        let r = Rating { imdb: Some("8".into()), rotten_tomatoes: None, imdb_id: "tt1".into(), title: "X".into(), year: "2020".into() };
+        let found = Cached { at: 0, rating: Some(r) };
+        let missing = Cached { at: 0, rating: None };
+        assert!(is_fresh(&found, 20 * 24 * 3600));
+        assert!(!is_fresh(&found, 31 * 24 * 3600));
+        assert!(is_fresh(&missing, 3600));
+        assert!(!is_fresh(&missing, 25 * 3600));
+    }
+
+    #[test]
+    fn finds_the_year_of_a_unix_time() {
+        assert_eq!(year_of(0), 1970);
+        assert_eq!(year_of(951_782_400), 2000); // 2000-02-29
+        assert_eq!(year_of(1_798_761_600 - 1), 2026); // 2026-12-31 23:59:59
+        assert_eq!(year_of(1_798_761_600), 2027); // 2027-01-01
+        assert_eq!(year_of(1_796_515_200), 2026); // about 2026-12-06
+    }
+
+    #[test]
+    fn spaced_colon_is_fixed() {
+        assert_eq!(q("Avengers : Doomsday | Official Hindi Trailer"), Some(("Avengers: Doomsday".into(), None)));
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl SettingsPage {
             ("captions_lang", s.captions_lang.clone(), "en", |s, v| s.captions_lang = v),
             ("sb_min", format!("{}", s.sb_min_duration), "0", |s, v| s.sb_min_duration = v.parse().unwrap_or(0.0)),
             ("sb_user_id", s.sb_user_id.clone(), "Paste your private user ID", |s, v| s.sb_user_id = v),
-            ("omdb_key", s.omdb_key.clone(), "Your OMDb API key", |s, v| s.omdb_key = v),
+            ("omdb_key", s.omdb_key.clone(), "Your OMDb API key", |s, v| s.omdb_key = crate::api::ratings::clean_key(&v)),
         ];
         let mut inputs = Vec::new();
         let mut subs = Vec::new();
