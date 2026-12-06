@@ -5,6 +5,7 @@ pub mod http;
 pub mod innertube;
 pub mod jsc;
 pub mod json;
+pub mod ratings;
 pub mod services;
 pub mod streams;
 pub mod types;

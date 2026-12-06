@@ -74,6 +74,7 @@ impl SettingsPage {
             ("captions_lang", s.captions_lang.clone(), "en", |s, v| s.captions_lang = v),
             ("sb_min", format!("{}", s.sb_min_duration), "0", |s, v| s.sb_min_duration = v.parse().unwrap_or(0.0)),
             ("sb_user_id", s.sb_user_id.clone(), "Paste your private user ID", |s, v| s.sb_user_id = v),
+            ("omdb_key", s.omdb_key.clone(), "Your OMDb API key", |s, v| s.omdb_key = v),
         ];
         let mut inputs = Vec::new();
         let mut subs = Vec::new();
@@ -1156,6 +1157,13 @@ impl SettingsPage {
                 cx.default_global::<crate::ui::cards::Watched>().0.clear();
                 toast(cx, t("Watch history cleared"));
             }), cx))
+            .child(row(
+                "Movie ratings",
+                "Shows the IMDb and Rotten Tomatoes rating on trailers and films. Sends only the film's title and year to omdbapi.com, and only with this on.",
+                switch("mr", s.movie_ratings, |s, v| s.movie_ratings = v, cx),
+                cx,
+            ))
+            .child(row("OMDb API key", "A free key from omdbapi.com/apikey.aspx", text_field(&self.input("omdb_key"), 320., cx), cx))
     }
 
     fn network(&self, cx: &mut Context<Self>) -> Div {
