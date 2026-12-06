@@ -554,6 +554,7 @@ impl WatchPage {
                         let comments_token = w.comments_token.clone();
                         let has_chat = w.live_chat.is_some();
                         let film = ratings::film_query(&w.title);
+                        let date_text = w.date_text.clone();
                         if let (Some(pid), Some(list)) = (this.playlist_id.clone(), w.playlist.as_ref()) {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);
                         }
@@ -571,7 +572,7 @@ impl WatchPage {
                             let key = omdb_key;
                             let video_id = this.id.clone();
                             cx.spawn(async move |this, cx| {
-                                let rating = blocking(move || ratings::lookup(&query, &key).map_err(|e| e.to_string())).await;
+                                let rating = blocking(move || ratings::lookup(&query, &key, &date_text).map_err(|e| e.to_string())).await;
                                 let _ = this.update(cx, |this, cx| {
                                     if this.id == video_id && store::settings_snapshot().movie_ratings {
                                         this.film_rating = Some(rating);

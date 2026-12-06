@@ -12,6 +12,8 @@ use serde_json::Value;
 pub struct FilmQuery {
     pub title: String,
     pub year: Option<u16>,
+    /// a trailer or teaser, which is for a new film (a full movie can be any age)
+    pub trailer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,8 +40,13 @@ const FILM_WORDS: [&str; 4] = ["trailer", "teaser", "full movie", "full film"];
 /// Videos about a film rather than the film or its trailer.
 const NOT_A_FILM: [&str; 8] = ["trailers", "reaction", "reacts", "review", "breakdown", "explained", "analysis", "ranked"];
 
-/// What follows the film's title in "Dune Official Trailer"; the title ends where the first one starts.
+/// What follows the film's title in "Dune Official Trailer"; the title ends where the first one starts,
+/// unless "Trailer Park Boys" shows it is part of the title (see `AFTER_END`).
 const TITLE_ENDS: [&str; 4] = [" trailer", " teaser", " full movie", " full film"];
+
+/// These end the title wherever they are, even with the cast listed after them
+/// ("Above the Below Official Trailer (2026) Idris Elba").
+const SURE_ENDS: [&str; 6] = [" official trailer", " official teaser", " final trailer", " new trailer", " teaser trailer", " main trailer"];
 
 /// Words that can follow one of those without being part of a title ("Trailer 2", "Trailer HD"),
 /// unlike "Trailer Park Boys".
@@ -53,6 +60,11 @@ const BEFORE_END: [&str; 14] = [
 /// Where the film's own title ends in `ascii` (lower case, with a space in front), or its length.
 fn title_end(ascii: &str) -> usize {
     let mut end = ascii.len();
+    for marker in SURE_ENDS {
+        if let Some(at) = ascii.find(marker) {
+            end = end.min(at);
+        }
+    }
     for marker in TITLE_ENDS {
         let mut from = 0;
         while let Some(i) = ascii[from..].find(marker) {
@@ -122,7 +134,8 @@ pub fn film_query(video_title: &str) -> Option<FilmQuery> {
             }
         }
         if (2..=80).contains(&title.chars().count()) {
-            return Some(FilmQuery { title: title.to_string(), year });
+            let trailer = lower.contains("trailer") || lower.contains("teaser");
+            return Some(FilmQuery { title: title.to_string(), year, trailer });
         }
     }
     None
@@ -138,7 +151,15 @@ enum Answer {
     NotFound,
 }
 
-fn parse_answer(status: u16, v: &Value) -> Result<Answer> {
+/// Letters and digits only, in lower case, without a leading "the": "Dune: Part Two" and "Dune Part Two" match.
+fn plain_title(t: &str) -> String {
+    let t: String = t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    t.strip_prefix("the").map(str::to_string).filter(|r| !r.is_empty()).unwrap_or(t)
+}
+
+/// `asked` is the title that was looked up. OMDb matches loosely when given a year and may answer with a
+/// different film ("Oppenheimer" 2025 gives "Spionagefall Robert Oppenheimer"), which counts as not found.
+fn parse_answer(status: u16, v: &Value, asked: &str) -> Result<Answer> {
     let ok = v.get("Response").and_then(Value::as_str) == Some("True");
     if !ok {
         let error = v.get("Error").and_then(Value::as_str).unwrap_or("");
@@ -148,6 +169,9 @@ fn parse_answer(status: u16, v: &Value) -> Result<Answer> {
             return Ok(Answer::NotFound);
         }
         bail!("OMDb: {}", if error.is_empty() { format!("HTTP {status}") } else { error.to_string() });
+    }
+    if v.get("Title").and_then(Value::as_str).is_some_and(|got| plain_title(got) != plain_title(asked)) {
+        return Ok(Answer::NotFound);
     }
     let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != "N/A");
     let rotten = v
@@ -169,8 +193,8 @@ fn parse_answer(status: u16, v: &Value) -> Result<Answer> {
     }))
 }
 
-fn cache_key(q: &FilmQuery) -> String {
-    format!("omdb2:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0))
+fn cache_key(q: &FilmQuery, uploaded: u16) -> String {
+    format!("omdb4:{}:{}:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0), q.trailer, uploaded)
 }
 
 /// What the cache keeps per film. A rating changes slowly, but a film with none yet
@@ -188,13 +212,32 @@ fn is_fresh(c: &Cached, now: i64) -> bool {
     now - c.at < if c.rating.is_some() { FOUND_FOR_SECS } else { MISSING_FOR_SECS }
 }
 
-/// The years to try for a film: the one in the video's title, or else this year,
-/// next year and last year (trailers are for new films), and any year as a last resort.
-fn years_to_try(year: Option<u16>, this_year: u16) -> Vec<Option<u16>> {
-    match year {
-        Some(y) => vec![Some(y)],
-        None => vec![Some(this_year), Some(this_year + 1), Some(this_year.saturating_sub(1)), None],
+/// The years to try for a film: the one in the video's title. A trailer without one is for a film
+/// from the year it was uploaded, a year later or a year earlier; an older film of the same name
+/// would be the wrong one. A full movie can be any age.
+fn years_to_try(q: &FilmQuery, uploaded: u16) -> Vec<Option<u16>> {
+    match (q.year, q.trailer) {
+        (Some(y), _) => vec![Some(y)],
+        (None, true) => vec![Some(uploaded), Some(uploaded + 1), Some(uploaded.saturating_sub(1))],
+        (None, false) => vec![None],
     }
+}
+
+/// The year a video was uploaded, from YouTube's "3 years ago" or "Dec 5, 2022"; this year if it can't tell.
+fn upload_year(date_text: &str, this_year: u16) -> u16 {
+    let lower = date_text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if let Some(y) = words.iter().filter_map(|w| w.parse::<u16>().ok()).find(|y| (1990..=this_year + 1).contains(y)) {
+        return y;
+    }
+    for pair in words.windows(2) {
+        if let Ok(n) = pair[0].parse::<u16>()
+            && pair[1].starts_with("year")
+        {
+            return this_year.saturating_sub(n);
+        }
+    }
+    this_year
 }
 
 /// The calendar year of a Unix time (days since 1970 turned into a date, as in Howard Hinnant's `civil_from_days`).
@@ -216,7 +259,7 @@ fn ask(title: &str, year: Option<u16>, key: &str) -> Result<Answer> {
     }
     // the status and body only: an error from the HTTP layer would repeat the URL, and the key is in it
     let (status, body) = http::get_json_status(&url).map_err(|_| anyhow!("OMDb could not be reached"))?;
-    parse_answer(status, &body)
+    parse_answer(status, &body, title)
 }
 
 /// The key from what the user pasted: the key itself, or the link in OMDb's email that ends in `apikey=KEY`.
@@ -230,16 +273,17 @@ pub fn clean_key(pasted: &str) -> String {
 
 /// The rating for a film, from the local cache or else from OMDb. Ok(None) means
 /// OMDb has no rating for it; an Err (bad key, offline, daily limit) is not cached.
-pub fn lookup(q: &FilmQuery, key: &str) -> Result<Option<Rating>> {
+pub fn lookup(q: &FilmQuery, key: &str, date_text: &str) -> Result<Option<Rating>> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let cache = cache_key(q);
+    let uploaded = upload_year(date_text, year_of(now));
+    let cache = cache_key(q, uploaded);
     if let Some(hit) = store::kv_get(&cache).and_then(|t| serde_json::from_str::<Cached>(&t).ok())
         && is_fresh(&hit, now)
     {
         return Ok(hit.rating);
     }
     let mut rating = None;
-    for year in years_to_try(q.year, year_of(now)) {
+    for year in years_to_try(q, uploaded) {
         match ask(&q.title, year, key)? {
             Answer::Found(r) => {
                 rating = Some(r);
@@ -322,7 +366,7 @@ mod tests {
             "Ratings": [{"Source": "Internet Movie Database", "Value": "8.5/10"}, {"Source": "Rotten Tomatoes", "Value": "92%"}],
             "Response": "True"
         });
-        let Answer::Found(r) = parse_answer(200, &v).unwrap() else { panic!("expected a rating") };
+        let Answer::Found(r) = parse_answer(200, &v, "Dune: Part Two").unwrap() else { panic!("expected a rating") };
         assert_eq!(r.imdb.as_deref(), Some("8.5"));
         assert_eq!(r.rotten_tomatoes.as_deref(), Some("92%"));
         assert_eq!(r.imdb_url(), "https://www.imdb.com/title/tt15239678/");
@@ -331,10 +375,27 @@ mod tests {
     #[test]
     fn a_missing_score_is_left_out() {
         let v = json!({"Title": "X", "Year": "2030", "imdbRating": "N/A", "imdbID": "tt1", "Ratings": [], "Response": "True"});
-        assert_eq!(parse_answer(200, &v).unwrap(), Answer::Unrated);
+        assert_eq!(parse_answer(200, &v, "X").unwrap(), Answer::Unrated);
         let v = json!({"Title": "X", "Year": "2020", "imdbRating": "6.1", "imdbID": "tt1", "Response": "True"});
-        let Answer::Found(r) = parse_answer(200, &v).unwrap() else { panic!("expected a rating") };
+        let Answer::Found(r) = parse_answer(200, &v, "X").unwrap() else { panic!("expected a rating") };
         assert_eq!(r.rotten_tomatoes, None);
+    }
+
+    #[test]
+    fn a_different_film_is_not_a_match() {
+        let other = json!({"Title": "Spionagefall Robert Oppenheimer", "Year": "2025", "imdbRating": "N/A", "imdbID": "tt37727446", "Response": "True"});
+        assert_eq!(parse_answer(200, &other, "Oppenheimer").unwrap(), Answer::NotFound);
+        let same = json!({"Title": "Oppenheimer", "Year": "2023", "imdbRating": "8.2", "imdbID": "tt15398776", "Response": "True"});
+        assert!(matches!(parse_answer(200, &same, "Oppenheimer").unwrap(), Answer::Found(_)));
+    }
+
+    #[test]
+    fn titles_match_without_punctuation_case_or_the() {
+        assert_eq!(plain_title("Dune: Part Two"), plain_title("dune part two"));
+        assert_eq!(plain_title("The Batman"), plain_title("BATMAN"));
+        assert_eq!(plain_title("Spider-Man: No Way Home"), plain_title("Spider Man No Way Home"));
+        assert_ne!(plain_title("Oppenheimer"), plain_title("Spionagefall Robert Oppenheimer"));
+        assert_eq!(plain_title("The"), "the");
     }
 
     #[test]
@@ -346,9 +407,30 @@ mod tests {
     }
 
     #[test]
-    fn a_trailer_prefers_recent_years() {
-        assert_eq!(years_to_try(Some(2010), 2026), vec![Some(2010)]);
-        assert_eq!(years_to_try(None, 2026), vec![Some(2026), Some(2027), Some(2025), None]);
+    fn a_trailer_is_looked_up_around_its_upload_year() {
+        let film = |year, trailer| FilmQuery { title: "X".into(), year, trailer };
+        assert_eq!(years_to_try(&film(Some(2010), true), 2026), vec![Some(2010)]);
+        assert_eq!(years_to_try(&film(None, true), 2023), vec![Some(2023), Some(2024), Some(2022)]);
+        assert_eq!(years_to_try(&film(None, false), 2023), vec![None]);
+    }
+
+    #[test]
+    fn reads_the_upload_year() {
+        assert_eq!(upload_year("3 years ago", 2026), 2023);
+        assert_eq!(upload_year("1 year ago", 2026), 2025);
+        assert_eq!(upload_year("2 days ago", 2026), 2026);
+        assert_eq!(upload_year("Premiered 5 hours ago", 2026), 2026);
+        assert_eq!(upload_year("Dec 5, 2022", 2026), 2022);
+        assert_eq!(upload_year("5 Dec 2022", 2026), 2022);
+        assert_eq!(upload_year("", 2026), 2026);
+    }
+
+    #[test]
+    fn cast_after_the_trailer_marker_is_not_part_of_the_title() {
+        assert_eq!(q("ABOVE THE BELOW Official Trailer (2026) Idris Elba"), Some(("ABOVE THE BELOW".into(), Some(2026))));
+        assert_eq!(q("The Take | Official Teaser | Netflix"), Some(("The Take".into(), None)));
+        assert!(film_query("Dune | Official Trailer").unwrap().trailer);
+        assert!(!film_query("Inception (2010) Full Movie").unwrap().trailer);
     }
 
     #[test]
@@ -379,10 +461,10 @@ mod tests {
     #[test]
     fn only_an_unknown_title_is_remembered() {
         let missing = json!({"Response": "False", "Error": "Movie not found!"});
-        assert_eq!(parse_answer(200, &missing).unwrap(), Answer::NotFound);
+        assert_eq!(parse_answer(200, &missing, "X").unwrap(), Answer::NotFound);
         let bad_key = json!({"Response": "False", "Error": "Invalid API key!"});
-        assert!(parse_answer(401, &bad_key).is_err());
+        assert!(parse_answer(401, &bad_key, "X").is_err());
         let limit = json!({"Response": "False", "Error": "Request limit reached!"});
-        assert!(parse_answer(200, &limit).is_err());
+        assert!(parse_answer(200, &limit, "X").is_err());
     }
 }
