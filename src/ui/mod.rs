@@ -6,6 +6,7 @@ pub mod image_cache;
 pub mod music;
 pub mod pages;
 pub mod pip;
+pub mod rating_card;
 pub mod slot;
 pub mod transcript_menu;
 #[cfg(target_os = "linux")]

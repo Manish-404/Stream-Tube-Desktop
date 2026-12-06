@@ -6,6 +6,9 @@ use crate::store;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What to look up: the film's title as a viewer would say it, and its year if the video title gives one.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,7 +19,7 @@ pub struct FilmQuery {
     pub trailer: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rating {
     /// e.g. "8.5"
     pub imdb: Option<String>,
@@ -26,6 +29,29 @@ pub struct Rating {
     /// the title OMDb matched, so a wrong match is visible
     pub title: String,
     pub year: String,
+    // what the hover card shows
+    /// e.g. "1,234,567"
+    #[serde(default)]
+    pub votes: Option<String>,
+    /// e.g. "88"
+    #[serde(default)]
+    pub metascore: Option<String>,
+    /// e.g. "180 min"
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub director: Option<String>,
+    #[serde(default)]
+    pub actors: Option<String>,
+    #[serde(default)]
+    pub plot: Option<String>,
+    /// e.g. "PG-13"
+    #[serde(default)]
+    pub rated: Option<String>,
+    #[serde(default)]
+    pub awards: Option<String>,
 }
 
 impl Rating {
@@ -184,17 +210,69 @@ fn parse_answer(status: u16, v: &Value, asked: &str) -> Result<Answer> {
     if imdb.is_none() && rotten.is_none() {
         return Ok(Answer::Unrated);
     }
+    let own = |k: &str| text(k).map(str::to_string);
     Ok(Answer::Found(Rating {
         imdb,
         rotten_tomatoes: rotten,
         imdb_id: text("imdbID").ok_or_else(|| anyhow!("OMDb sent no IMDb id"))?.to_string(),
         title: text("Title").unwrap_or_default().to_string(),
         year: text("Year").unwrap_or_default().to_string(),
+        votes: own("imdbVotes"),
+        metascore: own("Metascore"),
+        runtime: own("Runtime"),
+        genre: own("Genre"),
+        director: own("Director"),
+        actors: own("Actors"),
+        plot: own("Plot"),
+        rated: own("Rated"),
+        awards: own("Awards"),
     }))
 }
 
+/// Answers already known in this session, so a card can show its rating while it draws, without waiting.
+fn memory() -> &'static Mutex<HashMap<String, Option<Rating>>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<String, Option<Rating>>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn remember(key: &str, rating: &Option<Rating>) {
+    let mut m = memory().lock().unwrap_or_else(|e| e.into_inner());
+    // one entry per film shown; start over now and then so a long session doesn't keep growing
+    if m.len() > 4000 {
+        m.clear();
+    }
+    m.insert(key.to_string(), rating.clone());
+}
+
+/// What a lookup has already found in this session: None if it hasn't been asked (or failed),
+/// Some(None) if the film has no rating yet.
+pub fn peek(q: &FilmQuery, date_text: &str) -> Option<Option<Rating>> {
+    memory().lock().unwrap_or_else(|e| e.into_inner()).get(&key(q, date_text)).cloned()
+}
+
+/// The name an answer is kept under.
+pub fn key(q: &FilmQuery, date_text: &str) -> String {
+    cache_key(q, upload_year(date_text, year_of(now_secs())))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+static PAUSED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lookups for the cards stop for a while after a failure (a bad key, the daily limit, no network),
+/// so a page full of films doesn't repeat the same failing request.
+pub fn pause(secs: u64) {
+    *PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(secs));
+}
+
+pub fn paused() -> bool {
+    PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
+}
+
 fn cache_key(q: &FilmQuery, uploaded: u16) -> String {
-    format!("omdb4:{}:{}:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0), q.trailer, uploaded)
+    format!("omdb5:{}:{}:{}:{}", q.title.to_lowercase(), q.year.unwrap_or(0), q.trailer, uploaded)
 }
 
 /// What the cache keeps per film. A rating changes slowly, but a film with none yet
@@ -274,12 +352,13 @@ pub fn clean_key(pasted: &str) -> String {
 /// The rating for a film, from the local cache or else from OMDb. Ok(None) means
 /// OMDb has no rating for it; an Err (bad key, offline, daily limit) is not cached.
 pub fn lookup(q: &FilmQuery, key: &str, date_text: &str) -> Result<Option<Rating>> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = now_secs();
     let uploaded = upload_year(date_text, year_of(now));
     let cache = cache_key(q, uploaded);
     if let Some(hit) = store::kv_get(&cache).and_then(|t| serde_json::from_str::<Cached>(&t).ok())
         && is_fresh(&hit, now)
     {
+        remember(&cache, &hit.rating);
         return Ok(hit.rating);
     }
     let mut rating = None;
@@ -297,6 +376,7 @@ pub fn lookup(q: &FilmQuery, key: &str, date_text: &str) -> Result<Option<Rating
     if let Ok(text) = serde_json::to_string(&Cached { at: now, rating: rating.clone() }) {
         store::kv_set(&cache, &text);
     }
+    remember(&cache, &rating);
     Ok(rating)
 }
 
@@ -373,6 +453,50 @@ mod tests {
     }
 
     #[test]
+    fn keeps_what_the_hover_card_shows() {
+        let v = json!({
+            "Title": "Oppenheimer", "Year": "2023", "Rated": "R", "Runtime": "180 min", "Genre": "Biography, Drama, History",
+            "Director": "Christopher Nolan", "Actors": "Cillian Murphy, Emily Blunt", "Plot": "The story of J. Robert Oppenheimer.",
+            "Awards": "Won 7 Oscars. 313 wins & 336 nominations total", "Metascore": "90", "imdbRating": "8.2", "imdbVotes": "1,000,000",
+            "imdbID": "tt15398776", "Ratings": [{"Source": "Rotten Tomatoes", "Value": "93%"}], "Response": "True"
+        });
+        let Answer::Found(r) = parse_answer(200, &v, "Oppenheimer").unwrap() else { panic!("expected a rating") };
+        assert_eq!(r.runtime.as_deref(), Some("180 min"));
+        assert_eq!(r.metascore.as_deref(), Some("90"));
+        assert_eq!(r.votes.as_deref(), Some("1,000,000"));
+        assert_eq!(r.director.as_deref(), Some("Christopher Nolan"));
+        assert_eq!(r.rated.as_deref(), Some("R"));
+        // a field OMDb marks N/A is left out
+        let v = json!({"Title": "X", "Year": "2020", "imdbRating": "6.1", "imdbID": "tt1", "Awards": "N/A", "Plot": "N/A", "Response": "True"});
+        let Answer::Found(r) = parse_answer(200, &v, "X").unwrap() else { panic!("expected a rating") };
+        assert_eq!((r.awards, r.plot), (None, None));
+    }
+
+    #[test]
+    fn a_failure_pauses_the_cards_for_a_while() {
+        assert!(!paused());
+        pause(60);
+        assert!(paused());
+        pause(0);
+        assert!(!paused());
+    }
+
+    #[test]
+    fn a_cache_entry_from_before_the_details_still_reads() {
+        let old = r#"{"at":5,"rating":{"imdb":"8.2","rotten_tomatoes":"93%","imdb_id":"tt1","title":"X","year":"2020"}}"#;
+        let c: Cached = serde_json::from_str(old).unwrap();
+        assert_eq!(c.rating.unwrap().plot, None);
+    }
+
+    #[test]
+    fn a_found_rating_can_be_peeked_by_a_card() {
+        let q = FilmQuery { title: "Peek Test Film".into(), year: None, trailer: true };
+        assert_eq!(peek(&q, "2 days ago"), None);
+        remember(&key(&q, "2 days ago"), &None);
+        assert_eq!(peek(&q, "2 days ago"), Some(None));
+    }
+
+    #[test]
     fn a_missing_score_is_left_out() {
         let v = json!({"Title": "X", "Year": "2030", "imdbRating": "N/A", "imdbID": "tt1", "Ratings": [], "Response": "True"});
         assert_eq!(parse_answer(200, &v, "X").unwrap(), Answer::Unrated);
@@ -435,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_missing_rating_is_asked_again_the_next_day() {
-        let r = Rating { imdb: Some("8".into()), rotten_tomatoes: None, imdb_id: "tt1".into(), title: "X".into(), year: "2020".into() };
+        let r = Rating { imdb: Some("8".into()), imdb_id: "tt1".into(), title: "X".into(), year: "2020".into(), ..Default::default() };
         let found = Cached { at: 0, rating: Some(r) };
         let missing = Cached { at: 0, rating: None };
         assert!(is_fresh(&found, 20 * 24 * 3600));

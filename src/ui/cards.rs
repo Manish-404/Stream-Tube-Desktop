@@ -44,6 +44,7 @@ fn pending() -> &'static Mutex<HashSet<String>> {
 
 /// Returns (title, thumbnail) possibly replaced by DeArrow.
 pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
+    request_rating(v, cx);
     let s = store::settings_snapshot();
     if !s.dearrow_titles && !s.dearrow_thumbnails {
         return (v.title.clone(), v.thumbnail.clone());
@@ -81,6 +82,90 @@ pub fn branded(v: &VideoItem, cx: &mut App) -> (String, String) {
             (v.title.clone(), v.thumbnail.clone())
         }
     }
+}
+
+// ───────────────────────── movie ratings on thumbnails ─────────────────────────
+
+fn rating_pending() -> &'static Mutex<HashSet<String>> {
+    static P: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+/// The film a trailer or full-movie card is about, and when it was uploaded ("3 years ago").
+fn rating_query(v: &VideoItem) -> Option<(crate::api::ratings::FilmQuery, String)> {
+    let q = crate::api::ratings::film_query(&v.title)?;
+    let date = v.published_text.clone().or_else(|| v.published_ts.map(crate::api::json::relative_from_ts)).unwrap_or_default();
+    Some((q, date))
+}
+
+/// With Movie ratings on, starts the OMDb lookup for a card that is a trailer or a film. The answer
+/// is drawn by `thumbnail` the next time the window redraws.
+fn request_rating(v: &VideoItem, cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let s = store::settings_snapshot();
+    if !s.movie_ratings || crate::incognito::active() || crate::api::ratings::paused() {
+        return;
+    }
+    let key = crate::api::ratings::clean_key(&s.omdb_key);
+    if key.is_empty() {
+        return;
+    }
+    let Some((q, date)) = rating_query(v) else { return };
+    let id = crate::api::ratings::key(&q, &date);
+    if crate::api::ratings::peek(&q, &date).is_some() || !rating_pending().lock().insert(id.clone()) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // a page of cards asks for many films at once: three at a time keeps OMDb's free daily limit and the network calm
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        while ACTIVE.fetch_update(SeqCst, SeqCst, |n| (n < 3).then_some(n + 1)).is_err() {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+        }
+        let result = blocking(move || crate::api::ratings::lookup(&q, &key, &date)).await;
+        ACTIVE.fetch_sub(1, SeqCst);
+        rating_pending().lock().remove(&id);
+        if result.is_err() {
+            // a bad key, the daily limit or no network: don't repeat it for every card
+            crate::api::ratings::pause(300);
+        }
+        // redraw once for the answers that arrive together, as `branded` does
+        static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
+        if !REDRAW_PENDING.swap(true, SeqCst) {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            REDRAW_PENDING.store(false, SeqCst);
+            let _ = cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
+}
+
+/// Small IMDb and Rotten Tomatoes scores in the corner of a trailer or film's thumbnail; the pointer
+/// resting on them opens the details.
+fn rating_badge(v: &VideoItem) -> Option<AnyElement> {
+    if !store::settings_snapshot().movie_ratings || crate::incognito::active() {
+        return None;
+    }
+    let (q, date) = rating_query(v)?;
+    let r = crate::api::ratings::peek(&q, &date).flatten()?;
+    let pill = |bg: u32, fg: u32, text: String| {
+        div().px_1().rounded_sm().bg(rgb(bg)).text_color(rgb(fg)).text_xs().font_weight(FontWeight::SEMIBOLD).child(text)
+    };
+    let card = r.clone();
+    Some(
+        div()
+            .id(SharedString::from(format!("rating-{}", v.id)))
+            .absolute()
+            .top_1()
+            .left_1()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .when_some(r.imdb.clone(), |d, s| d.child(pill(crate::ui::rating_card::IMDB_YELLOW, 0x000000, format!("IMDb {s}"))))
+            .when_some(r.rotten_tomatoes.clone(), |d, s| d.child(pill(crate::ui::rating_card::TOMATO_RED, 0xFFFFFF, format!("RT {s}"))))
+            .tooltip(move |window, cx| crate::ui::rating_card::tooltip(&card, window, cx))
+            .into_any_element(),
+    )
 }
 
 // ───────────────────────── shared pieces ─────────────────────────
@@ -166,6 +251,7 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
+        .children(rating_badge(v))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
             d.child(
                 // a rectangle would stick out past the rounded bottom corners, so the bar

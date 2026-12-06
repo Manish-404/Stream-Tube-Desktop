@@ -2280,10 +2280,10 @@ fn film_rating_row(found: &Result<Option<Rating>, String>, cx: &App) -> Div {
     };
     let chip = || div().flex().items_center().h_7().px_3().rounded_full().text_sm().font_weight(FontWeight::SEMIBOLD);
     // each service's logo colour: IMDb yellow with black text, Rotten Tomatoes red with white text
-    const IMDB_YELLOW: u32 = 0xF5C518;
+    use crate::ui::rating_card::{IMDB_YELLOW, TOMATO_RED, tooltip};
     const IMDB_YELLOW_HOVER: u32 = 0xFFD84A;
-    const TOMATO_RED: u32 = 0xFA320A;
     let url = r.imdb_url();
+    let (imdb_card, tomato_card) = (r.clone(), r.clone());
     div()
         .flex()
         .flex_wrap()
@@ -2297,13 +2297,14 @@ fn film_rating_row(found: &Result<Option<Rating>, String>, cx: &App) -> Div {
                     .text_color(rgb(0x000000))
                     .cursor_pointer()
                     .hover(|st| st.bg(rgb(IMDB_YELLOW_HOVER)))
+                    .tooltip(move |window, cx| tooltip(&imdb_card, window, cx))
                     .on_click(move |_, _, _| {
                         let _ = open::that(&url);
                     })
                     .child(format!("IMDb {score}")),
             )
         })
-        .when_some(r.rotten_tomatoes.clone(), |d, score| d.child(chip().bg(rgb(TOMATO_RED)).text_color(rgb(0xFFFFFF)).child(format!("Rotten Tomatoes {score}"))))
+        .when_some(r.rotten_tomatoes.clone(), |d, score| d.child(chip().id("film-tomato").bg(rgb(TOMATO_RED)).text_color(rgb(0xFFFFFF)).tooltip(move |window, cx| tooltip(&tomato_card, window, cx)).child(format!("Rotten Tomatoes {score}"))))
         .child(div().text_xs().text_color(p.text3).child(format!("{} ({})", r.title, r.year)))
 }
 
